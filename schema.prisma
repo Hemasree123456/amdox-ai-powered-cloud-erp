@@ -1,0 +1,539 @@
+// ============================================================
+// AMDOX ERP - Prisma Schema
+// Multi-tenant Cloud ERP data model
+// PostgreSQL 17 compatible
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------------------------------------
+// TENANCY & IDENTITY
+// ------------------------------------------------------------
+
+enum Role {
+  SUPER_ADMIN
+  TENANT_ADMIN
+  MANAGER
+  VIEWER
+}
+
+model Tenant {
+  id        String   @id @default(uuid())
+  name      String
+  domain    String   @unique
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users          User[]
+  accounts       Account[]
+  journalEntries JournalEntry[]
+  employees      Employee[]
+  vendors        Vendor[]
+  inventoryItems InventoryItem[]
+  purchaseOrders PurchaseOrder[]
+  invoices       Invoice[]
+  projects       Project[]
+  notifications  Notification[]
+  auditLogs      AuditLog[]
+  forecasts      Forecast[]
+
+  @@map("tenants")
+}
+
+model User {
+  id           String   @id @default(uuid())
+  tenantId     String
+  email        String
+  passwordHash String
+  firstName    String
+  lastName     String
+  role         Role     @default(VIEWER)
+  isActive     Boolean  @default(true)
+  mfaEnabled   Boolean  @default(false)
+  mfaSecret    String?
+  lastLoginAt  DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  tenant         Tenant          @relation(fields: [tenantId], references: [id])
+  employee       Employee?
+  notifications  Notification[]
+  auditLogs      AuditLog[]
+  refreshTokens  RefreshToken[]
+
+  @@unique([tenantId, email])
+  @@index([tenantId])
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  tokenHash String
+  expiresAt DateTime
+  revoked   Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+// ------------------------------------------------------------
+// FINANCE / GL / AP-AR  (F-02, F-03)
+// ------------------------------------------------------------
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  REVENUE
+  EXPENSE
+}
+
+model Account {
+  id        String      @id @default(uuid())
+  tenantId  String
+  code      String
+  name      String
+  type      AccountType
+  currency  String      @default("USD")
+  isActive  Boolean     @default(true)
+  createdAt DateTime    @default(now())
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id])
+  journalLines JournalLine[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+  @@map("accounts")
+}
+
+enum JournalStatus {
+  DRAFT
+  POSTED
+  REVERSED
+}
+
+model JournalEntry {
+  id          String        @id @default(uuid())
+  tenantId    String
+  reference   String
+  description String?
+  entryDate   DateTime
+  status      JournalStatus @default(DRAFT)
+  periodLock  Boolean       @default(false)
+  createdById String
+  createdAt   DateTime      @default(now())
+
+  tenant Tenant        @relation(fields: [tenantId], references: [id])
+  lines  JournalLine[]
+
+  @@index([tenantId, entryDate])
+  @@map("journal_entries")
+}
+
+model JournalLine {
+  id        String   @id @default(uuid())
+  entryId   String
+  accountId String
+  debit     Decimal  @default(0) @db.Decimal(18, 2)
+  credit    Decimal  @default(0) @db.Decimal(18, 2)
+  memo      String?
+
+  entry   JournalEntry @relation(fields: [entryId], references: [id])
+  account Account      @relation(fields: [accountId], references: [id])
+
+  @@index([entryId])
+  @@index([accountId])
+  @@map("journal_lines")
+}
+
+enum InvoiceType {
+  PAYABLE
+  RECEIVABLE
+}
+
+enum InvoiceStatus {
+  PENDING
+  MATCHED
+  APPROVED
+  PAID
+  OVERDUE
+  DISPUTED
+}
+
+model Invoice {
+  id          String        @id @default(uuid())
+  tenantId    String
+  type        InvoiceType
+  vendorId    String?
+  customerName String?
+  invoiceNo   String
+  amount      Decimal       @db.Decimal(18, 2)
+  currency    String        @default("USD")
+  status      InvoiceStatus @default(PENDING)
+  dueDate     DateTime
+  matchedPoId String?
+  createdAt   DateTime      @default(now())
+
+  tenant Tenant  @relation(fields: [tenantId], references: [id])
+  vendor Vendor? @relation(fields: [vendorId], references: [id])
+
+  @@index([tenantId, status])
+  @@map("invoices")
+}
+
+// ------------------------------------------------------------
+// HR & PAYROLL  (F-04)
+// ------------------------------------------------------------
+
+enum EmploymentStatus {
+  ACTIVE
+  ON_LEAVE
+  TERMINATED
+}
+
+model Employee {
+  id               String           @id @default(uuid())
+  tenantId         String
+  userId           String?          @unique
+  employeeCode     String
+  firstName        String
+  lastName         String
+  department       String
+  jobTitle         String
+  managerId        String?
+  baseSalary       Decimal          @db.Decimal(14, 2)
+  status           EmploymentStatus @default(ACTIVE)
+  hiredAt          DateTime
+  createdAt        DateTime         @default(now())
+
+  tenant      Tenant        @relation(fields: [tenantId], references: [id])
+  user        User?         @relation(fields: [userId], references: [id])
+  manager     Employee?     @relation("ManagerReports", fields: [managerId], references: [id])
+  reports     Employee[]    @relation("ManagerReports")
+  leaves      LeaveRequest[]
+  attendance  Attendance[]
+  payslips    Payslip[]
+  taskAssignments TaskAssignment[]
+
+  @@unique([tenantId, employeeCode])
+  @@index([tenantId])
+  @@map("employees")
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model LeaveRequest {
+  id          String      @id @default(uuid())
+  employeeId  String
+  leaveType   String
+  startDate   DateTime
+  endDate     DateTime
+  status      LeaveStatus @default(PENDING)
+  reason      String?
+  createdAt   DateTime    @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id])
+
+  @@index([employeeId])
+  @@map("leave_requests")
+}
+
+model Attendance {
+  id         String    @id @default(uuid())
+  employeeId String
+  clockIn    DateTime
+  clockOut   DateTime?
+  overtimeMins Int     @default(0)
+
+  employee Employee @relation(fields: [employeeId], references: [id])
+
+  @@index([employeeId, clockIn])
+  @@map("attendance")
+}
+
+enum PayrollStatus {
+  PENDING
+  PROCESSED
+  FAILED
+  REVERSED
+}
+
+model Payslip {
+  id          String        @id @default(uuid())
+  employeeId  String
+  periodMonth Int
+  periodYear  Int
+  grossPay    Decimal       @db.Decimal(14, 2)
+  deductions  Decimal       @db.Decimal(14, 2)
+  netPay      Decimal       @db.Decimal(14, 2)
+  status      PayrollStatus @default(PENDING)
+  generatedAt DateTime      @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id])
+
+  @@unique([employeeId, periodMonth, periodYear])
+  @@map("payslips")
+}
+
+// ------------------------------------------------------------
+// SUPPLY CHAIN & INVENTORY  (F-05)
+// ------------------------------------------------------------
+
+model Vendor {
+  id        String   @id @default(uuid())
+  tenantId  String
+  name      String
+  email     String
+  phone     String?
+  rating    Float?   @default(0)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  tenant         Tenant          @relation(fields: [tenantId], references: [id])
+  purchaseOrders PurchaseOrder[]
+  invoices       Invoice[]
+
+  @@index([tenantId])
+  @@map("vendors")
+}
+
+model InventoryItem {
+  id           String   @id @default(uuid())
+  tenantId     String
+  sku          String
+  name         String
+  category     String?
+  quantity     Int      @default(0)
+  reorderPoint Int      @default(10)
+  reorderQty   Int      @default(50)
+  unitCost     Decimal  @db.Decimal(12, 2)
+  warehouse    String   @default("MAIN")
+  updatedAt    DateTime @updatedAt
+
+  tenant         Tenant          @relation(fields: [tenantId], references: [id])
+  poLines        PurchaseOrderLine[]
+  demandHistory  DemandRecord[]
+  forecasts      Forecast[]
+
+  @@unique([tenantId, sku])
+  @@index([tenantId])
+  @@map("inventory_items")
+}
+
+enum POStatus {
+  DRAFT
+  SENT
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CANCELLED
+}
+
+model PurchaseOrder {
+  id          String   @id @default(uuid())
+  tenantId    String
+  vendorId    String
+  poNumber    String
+  status      POStatus @default(DRAFT)
+  autoGenerated Boolean @default(false)
+  createdAt   DateTime @default(now())
+
+  tenant Tenant              @relation(fields: [tenantId], references: [id])
+  vendor Vendor              @relation(fields: [vendorId], references: [id])
+  lines  PurchaseOrderLine[]
+
+  @@unique([tenantId, poNumber])
+  @@index([tenantId])
+  @@map("purchase_orders")
+}
+
+model PurchaseOrderLine {
+  id           String  @id @default(uuid())
+  poId         String
+  itemId       String
+  quantity     Int
+  unitCost     Decimal @db.Decimal(12, 2)
+  receivedQty  Int     @default(0)
+
+  po   PurchaseOrder @relation(fields: [poId], references: [id])
+  item InventoryItem @relation(fields: [itemId], references: [id])
+
+  @@index([poId])
+  @@map("purchase_order_lines")
+}
+
+// Daily demand history — used by the forecasting engine
+model DemandRecord {
+  id        String   @id @default(uuid())
+  itemId    String
+  date      DateTime
+  unitsSold Int
+
+  item InventoryItem @relation(fields: [itemId], references: [id])
+
+  @@index([itemId, date])
+  @@map("demand_records")
+}
+
+// ------------------------------------------------------------
+// AI DEMAND FORECASTING  (F-06)
+// ------------------------------------------------------------
+
+model Forecast {
+  id           String   @id @default(uuid())
+  tenantId     String
+  itemId       String
+  horizonDays  Int
+  predicted    Json     // array of {date, predictedUnits}
+  mape         Float?   // model accuracy on backtest, if available
+  algorithm    String   @default("moving-average-trend")
+  generatedAt  DateTime @default(now())
+
+  tenant Tenant        @relation(fields: [tenantId], references: [id])
+  item   InventoryItem @relation(fields: [itemId], references: [id])
+
+  @@index([tenantId, itemId])
+  @@map("forecasts")
+}
+
+// ------------------------------------------------------------
+// PROJECT MANAGEMENT  (F-07)
+// ------------------------------------------------------------
+
+enum ProjectStatus {
+  PLANNED
+  IN_PROGRESS
+  ON_HOLD
+  COMPLETED
+}
+
+model Project {
+  id          String        @id @default(uuid())
+  tenantId    String
+  name        String
+  description String?
+  status      ProjectStatus @default(PLANNED)
+  budget      Decimal       @db.Decimal(14, 2)
+  actualSpend Decimal       @default(0) @db.Decimal(14, 2)
+  startDate   DateTime
+  endDate     DateTime
+  createdAt   DateTime      @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  tasks  Task[]
+
+  @@index([tenantId])
+  @@map("projects")
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  BLOCKED
+  DONE
+}
+
+model Task {
+  id           String     @id @default(uuid())
+  projectId    String
+  name         String
+  status       TaskStatus @default(TODO)
+  startDate    DateTime
+  endDate      DateTime
+  dependsOnId  String?
+  createdAt    DateTime   @default(now())
+
+  project     Project          @relation(fields: [projectId], references: [id])
+  dependsOn   Task?            @relation("TaskDependency", fields: [dependsOnId], references: [id])
+  dependents  Task[]           @relation("TaskDependency")
+  assignments TaskAssignment[]
+
+  @@index([projectId])
+  @@map("tasks")
+}
+
+model TaskAssignment {
+  id         String @id @default(uuid())
+  taskId     String
+  employeeId String
+
+  task     Task     @relation(fields: [taskId], references: [id])
+  employee Employee @relation(fields: [employeeId], references: [id])
+
+  @@unique([taskId, employeeId])
+  @@map("task_assignments")
+}
+
+// ------------------------------------------------------------
+// NOTIFICATIONS  (F-10)
+// ------------------------------------------------------------
+
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+  SMS
+  WEBHOOK
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+model Notification {
+  id        String              @id @default(uuid())
+  tenantId  String
+  userId    String?
+  channel   NotificationChannel
+  eventType String
+  payload   Json
+  status    NotificationStatus  @default(PENDING)
+  retries   Int                 @default(0)
+  createdAt DateTime            @default(now())
+  sentAt    DateTime?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  user   User?  @relation(fields: [userId], references: [id])
+
+  @@index([tenantId, status])
+  @@map("notifications")
+}
+
+// ------------------------------------------------------------
+// AUDIT LOG  (F-09)
+// ------------------------------------------------------------
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  tenantId   String
+  userId     String?
+  action     String
+  entityType String
+  entityId   String
+  diff       Json?
+  prevHash   String?
+  hash       String
+  createdAt  DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  user   User?  @relation(fields: [userId], references: [id])
+
+  @@index([tenantId, entityType, entityId])
+  @@map("audit_logs")
+}
